@@ -1,9 +1,16 @@
-// Nonogram solver v1: exact line solving (fwd/bwd DP) to a fixed point,
+// Nonogram solver v2: v1's exact line solving (fwd/bwd DP) to a fixed point,
 // single-cell probing, and depth-first search over cells, all counted in
 // line solves (work) -- never the wall clock, so two runs agree byte for byte.
-// Per-puzzle work budgets by size plus one global budget keep the whole set
-// inside the wall; an unsolved puzzle is answered with the all-empty grid,
-// which is validly formatted (0 points either way).
+//
+// v2 hardening (mid-tier budget tail): v1's 200k per-puzzle cap clipped the
+// mid tier's long work tail (observed need up to ~262k), flipping ~1 set in
+// 9 to 500,000. v2 reallocates budget: the 60-70 tier (proven out of reach
+// for this method family) drops to a 40k token attempt, the mid tier rises
+// to 500k, and any still-unsolved small/mid puzzle climbs a fixed
+// deterministic strategy ladder -- transposed orientation, swapped branch
+// value order, then look-ahead -- each rung with its own work cap, all
+// under one global work budget. An unsolved puzzle is answered with the
+// all-empty grid, which is validly formatted (0 points either way).
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -278,6 +285,7 @@ function makeSolver(p) {
     const probeCells = opts.probeCells ?? Infinity;
     const useLA = !!opts.lookahead;
     const laCells = opts.laCells ?? 16;
+    const order = opts.order ?? [F, E];
     const dfs = (g, depth) => {
       if (work > budget) return null;
       nodes++;
@@ -306,7 +314,7 @@ function makeSolver(p) {
         cell = branchCell(g);
       }
       if (cell < 0) return null;
-      for (const v of [F, E]) {
+      for (const v of order) {
         const g2 = g.slice();
         g2[cell] = v;
         const r = dfs(g2, depth + 1);
@@ -333,25 +341,65 @@ function readPuzzle(text) {
   return { width, height, rows: lines.slice(1, 1 + height).map(clue), cols: lines.slice(1 + height, 1 + height + width).map(clue) };
 }
 
+const transposePuzzle = (p) => ({ width: p.height, height: p.width, rows: p.cols, cols: p.rows });
+// gt is a solution of transposePuzzle(p): gt[y'][x'] with y' in [0,p.width),
+// x' in [0,p.height). The original grid is g[y][x] = gt[x][y].
+function untranspose(gt, p) {
+  const g = new Int8Array(p.width * p.height);
+  for (let y = 0; y < p.height; y++)
+    for (let x = 0; x < p.width; x++)
+      g[y * p.width + x] = gt[x * p.height + y];
+  return g;
+}
+
+// Budgets are all in work units (line solves), never time. GLOBAL_BUDGET is
+// the hard ceiling across both passes; per-attempt caps bind first.
+const GLOBAL_BUDGET = 1200000;
 let globalWork = 0;
-const GLOBAL_BUDGET = 600000;
+const attempt = (puzzle, cap, opts) => {
+  const budget = Math.min(cap, Math.max(0, GLOBAL_BUDGET - globalWork));
+  if (budget <= 0) return null;
+  const r = makeSolver(puzzle).solve(budget, opts);
+  globalWork += r.work;
+  return r.sol;
+};
+
+const entries = [];
 for (const id of readdirSync(I).sort()) {
   const p = readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-  const size = Math.max(p.width, p.height);
-  const perPuzzle = size <= 30 ? 50000 : size <= 50 ? 200000 : 100000;
-  const budget = Math.min(perPuzzle, Math.max(0, GLOBAL_BUDGET - globalWork));
-  const solver = makeSolver(p);
-  const r = budget > 0 ? solver.solve(budget, { probeDepth: 99 }) : { sol: null, work: 0, nodes: 0 };
-  globalWork += r.work;
+  entries.push({ id, p, size: Math.max(p.width, p.height), sol: null });
+}
+
+// Pass 1: v1 strategy everywhere; budget reallocated by tier (mid up, big
+// down -- the big tier's extra budget bought nothing in any tested set).
+for (const e of entries) {
+  const cap = e.size <= 30 ? 50000 : e.size <= 50 ? 500000 : 40000;
+  e.sol = attempt(e.p, cap, { probeDepth: 99 });
+}
+
+// Pass 2: deterministic strategy ladder, only for unsolved small/mid
+// puzzles (the big tier is out of scope by design). Fixed rung order:
+// transposed orientation -> swapped branch value order -> look-ahead.
+for (const e of entries) {
+  if (e.sol || e.size > 50) continue;
+  const tp = transposePuzzle(e.p);
+  const gt = attempt(tp, 500000, { probeDepth: 99 });
+  if (gt) { e.sol = untranspose(gt, e.p); continue; }
+  e.sol = attempt(e.p, 500000, { probeDepth: 99, order: [E, F] });
+  if (e.sol) continue;
+  e.sol = attempt(e.p, 300000, { probeDepth: 0, lookahead: true });
+}
+
+for (const e of entries) {
   // Fallback for an unsolved puzzle: the all-empty grid. It is validly
   // formatted (0 points either way); forced cells would not change that.
-  const grid = r.sol ?? new Int8Array(p.width * p.height);
+  const grid = e.sol ?? new Int8Array(e.p.width * e.p.height);
   const rows = [];
-  for (let y = 0; y < p.height; y++) {
+  for (let y = 0; y < e.p.height; y++) {
     let line = '';
-    for (let x = 0; x < p.width; x++) line += grid[y * p.width + x] === 1 ? '#' : '.';
+    for (let x = 0; x < e.p.width; x++) line += grid[y * e.p.width + x] === 1 ? '#' : '.';
     rows.push(line);
   }
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), rows.join('\n') + '\n');
+  mkdirSync(join(O, e.id), { recursive: true });
+  writeFileSync(join(O, e.id, 'solution.txt'), rows.join('\n') + '\n');
 }
